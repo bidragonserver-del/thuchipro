@@ -1,0 +1,81 @@
+name: Build APK from latest ZIP
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select newest ZIP in repository
+        id: select_zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          latest=""
+          latest_time=0
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            # Pick the ZIP with the most recent commit affecting that file.
+            stamp=$(git log -1 --format=%ct -- "$file" || true)
+            stamp=${stamp:-0}
+            if (( stamp > latest_time )); then
+              latest_time=$stamp
+              latest="$file"
+            fi
+          done < <(git ls-files '*.zip')
+
+          if [[ -z "$latest" ]]; then
+            echo "No tracked .zip file found in this repository." >&2
+            exit 1
+          fi
+          echo "Selected ZIP: $latest"
+          echo "zip_path=$latest" >> "$GITHUB_OUTPUT"
+
+      - name: Extract selected ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p extracted
+          unzip -q "${{ steps.select_zip.outputs.zip_path }}" -d extracted
+          project_dir=$(find extracted -type f -name pubspec.yaml -print -quit | xargs -r dirname)
+          if [[ -z "$project_dir" ]]; then
+            echo "The selected ZIP does not contain a Flutter pubspec.yaml." >&2
+            exit 1
+          fi
+          echo "PROJECT_DIR=$project_dir" >> "$GITHUB_ENV"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Android platform files
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter create --platforms=android .
+
+      - name: Get dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter pub get
+
+      - name: Build release APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter build apk --release
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: moneyflow-release-apk
+          path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
