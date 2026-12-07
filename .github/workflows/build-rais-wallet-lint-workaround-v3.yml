@@ -1,0 +1,133 @@
+name: Build release APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '*.zip'
+      - '**/*.zip'
+      - '.github/workflows/build-moneyflow-no-tree-shake.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select newly uploaded ZIP
+        id: source
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          candidates=()
+
+          # For a push, consider ZIPs changed by that push, regardless of filename.
+          if [[ "$EVENT_NAME" == "push" && -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
+            while IFS= read -r file; do
+              [[ -n "$file" ]] && candidates+=("$file")
+            done < <(git diff --name-only "$BEFORE_SHA" "$CURRENT_SHA" -- '*.zip')
+          fi
+
+          # Manual runs (or pushes without a changed ZIP) use the most recently committed ZIP.
+          if [[ ${#candidates[@]} -eq 0 ]]; then
+            latest_file=""
+            latest_time=-1
+            while IFS= read -r file; do
+              [[ -n "$file" && -f "$file" ]] || continue
+              committed_at="$(git log -1 --format=%ct -- "$file")"
+              if (( committed_at > latest_time )); then
+                latest_time="$committed_at"
+                latest_file="$file"
+              fi
+            done < <(git ls-files '*.zip')
+            [[ -n "$latest_file" ]] && candidates+=("$latest_file")
+          fi
+
+          # If a push changed multiple ZIPs, select the one with the newest commit touching it.
+          selected=""
+          latest_time=-1
+          for file in "${candidates[@]}"; do
+            [[ -f "$file" ]] || continue
+            committed_at="$(git log -1 --format=%ct -- "$file")"
+            if (( committed_at > latest_time )) || [[ "$committed_at" == "$latest_time" && "$file" > "$selected" ]]; then
+              latest_time="$committed_at"
+              selected="$file"
+            fi
+          done
+
+          [[ -n "$selected" ]] || { echo "No ZIP source found"; exit 1; }
+          echo "Selected ZIP: $selected"
+          sha256sum "$selected"
+          echo "zip_path=$selected" >> "$GITHUB_OUTPUT"
+
+      - name: Extract Flutter project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir extracted
+          unzip -q "${{ steps.source.outputs.zip_path }}" -d extracted
+          pubspec="$(find extracted -name pubspec.yaml -print -quit)"
+          [[ -n "$pubspec" ]] || { echo "pubspec.yaml not found in ZIP"; exit 1; }
+          echo "PROJECT_DIR=$(dirname "$pubspec")" >> "$GITHUB_ENV"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Prepare dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -euo pipefail
+          if [[ ! -d android ]]; then
+            flutter create --platforms=android --org com.moneyflow .
+          fi
+          flutter pub get
+
+          # Create a Gradle init script that skips only the crashing lint task
+          # in the image_picker_android plugin. app-level lint.xml cannot affect
+          # a library module's lintVitalAnalyzeRelease task.
+          # Gradle automatically loads $HOME/.gradle/init.gradle.
+          # Do not pass -I through GRADLE_OPTS: that variable is consumed by the
+          # JVM launcher, which caused "Unrecognized option: -I".
+          mkdir -p "$HOME/.gradle"
+          cat > "$HOME/.gradle/init.gradle" <<'GRADLE_EOF'
+          allprojects { p ->
+              p.tasks.configureEach { t ->
+                  if (p.name == 'image_picker_android' &&
+                      t.name == 'lintVitalAnalyzeRelease') {
+                      t.enabled = false
+                      println("Rais workaround: disabled ${p.path}:${t.name}")
+                  }
+              }
+          }
+          GRADLE_EOF
+
+      - name: Build release APK (disable icon tree shaking)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter build apk --release --no-tree-shake-icons
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: moneyflow-release-apk
+          path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
