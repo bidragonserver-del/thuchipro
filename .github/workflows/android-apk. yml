@@ -1,0 +1,38 @@
+name: Build Rais Wallet APK
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '**.dart'
+      - 'pubspec.yaml'
+      - 'assets/**'
+      - '.github/workflows/android-apk.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Generate Android platform files
+        run: flutter create --platforms=android --project-name rais_wallet .
+      - name: Set Android app label
+        run: sed -i 's/android:label="rais_wallet"/android:label="Rais Wallet"/' android/app/src/main/AndroidManifest.xml
+      - name: Resolve dependencies
+        run: flutter pub get
+      - name: Generate launcher icons
+        run: dart run flutter_launcher_icons
+      - name: Build release APK
+        run: flutter build apk --release --no-tree-shake-icons
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rais-wallet-release-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
