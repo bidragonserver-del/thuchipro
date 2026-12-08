@@ -1,0 +1,79 @@
+name: Build Android APK
+on:
+  workflow_dispatch:
+    inputs:
+      project_zip:
+        description: 'Tên ZIP ở thư mục gốc repository (để trống = ZIP cập nhật gần nhất)'
+        required: false
+        type: string
+        default: ''
+      build_mode:
+        description: 'Loại APK'
+        required: true
+        type: choice
+        options: [debug, release]
+        default: release
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select project ZIP from repository root
+        id: select
+        shell: bash
+        run: |
+          set -euo pipefail
+          REQUESTED="${{ inputs.project_zip }}"
+          if [[ -n "$REQUESTED" ]]; then
+            [[ "$REQUESTED" == *.zip ]] || { echo 'Tên project phải kết thúc bằng .zip'; exit 1; }
+            [[ -f "$GITHUB_WORKSPACE/$REQUESTED" ]] || { echo "Không tìm thấy ZIP ở thư mục gốc: $REQUESTED"; exit 1; }
+            SELECTED="$REQUESTED"
+          else
+            SELECTED="$(find . -maxdepth 1 -type f -name '*.zip' -printf '%T@ %f\n' | sort -nr | head -n1 | cut -d' ' -f2-)"
+            [[ -n "$SELECTED" ]] || { echo 'Không có file ZIP ở thư mục gốc repository.'; exit 1; }
+          fi
+          echo "zip=$SELECTED" >> "$GITHUB_OUTPUT"
+          echo "Selected project archive: $SELECTED"
+      - name: Unpack and locate Flutter project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/project-unpack"
+          unzip -q "$GITHUB_WORKSPACE/${{ steps.select.outputs.zip }}" -d "$RUNNER_TEMP/project-unpack"
+          PUBSPEC="$(find "$RUNNER_TEMP/project-unpack" -name pubspec.yaml -type f -print -quit)"
+          [[ -n "$PUBSPEC" ]] || { echo 'ZIP không chứa pubspec.yaml; không phải Flutter project.'; exit 1; }
+          PROJECT_DIR="$(dirname "$PUBSPEC")"
+          [[ -d "$PROJECT_DIR/android" ]] || { echo 'Project thiếu thư mục android/.'; exit 1; }
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Flutter dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter pub get
+      - name: Build APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          if [[ "${{ inputs.build_mode }}" == "release" ]]; then flutter build apk --release; else flutter build apk --debug; fi
+      - name: Verify APK output
+        shell: bash
+        run: |
+          APK="$(find "$PROJECT_DIR/build/app/outputs/flutter-apk" -maxdepth 1 -name '*.apk' -type f -print -quit)"
+          [[ -n "$APK" && -s "$APK" ]] || { echo 'Không tìm thấy APK đầu ra hợp lệ.'; exit 1; }
+          file "$APK"
+          unzip -t "$APK" >/dev/null
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          cp "$APK" "$GITHUB_WORKSPACE/artifacts/RaisWallet-${{ inputs.build_mode }}.apk"
+          echo "APK verified: $APK"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RaisWallet-${{ inputs.build_mode }}
+          path: artifacts/*.apk
+          if-no-files-found: error
