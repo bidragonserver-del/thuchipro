@@ -1,0 +1,97 @@
+name: Build Android APK
+on:
+  workflow_dispatch:
+    inputs:
+      project_zip:
+        description: 'Tên ZIP ở thư mục gốc (để trống = ZIP mới nhất)'
+        required: false
+        type: string
+        default: ''
+      build_mode:
+        description: 'Loại APK'
+        required: true
+        type: choice
+        options: [debug, release]
+        default: release
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select project ZIP from repository root
+        id: select
+        shell: bash
+        env:
+          REQUESTED: ${{ inputs.project_zip }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$REQUESTED" ]]; then
+            [[ "$REQUESTED" == *.zip && "$REQUESTED" != */* ]] || { echo 'Nhập tên ZIP đơn, nằm ở thư mục gốc.'; exit 1; }
+            [[ -f "$GITHUB_WORKSPACE/$REQUESTED" ]] || { echo "Không tìm thấy: $REQUESTED"; exit 1; }
+            SELECTED="$REQUESTED"
+          else
+            SELECTED="$(find . -maxdepth 1 -type f -name '*.zip' -printf '%T@ %f\n' | sort -nr | head -n1 | cut -d' ' -f2-)"
+            [[ -n "$SELECTED" ]] || { echo 'Không có ZIP ở thư mục gốc.'; exit 1; }
+          fi
+          echo "zip=$SELECTED" >> "$GITHUB_OUTPUT"
+          echo "Selected archive: $SELECTED"
+      - name: Unpack and locate Flutter project
+        id: project
+        shell: bash
+        env:
+          ARCHIVE: ${{ steps.select.outputs.zip }}
+        run: |
+          set -euo pipefail
+          DEST="$RUNNER_TEMP/project-unpack"
+          mkdir -p "$DEST"
+          unzip -q "$GITHUB_WORKSPACE/$ARCHIVE" -d "$DEST"
+          PUBSPEC="$(find "$DEST" -type f -name pubspec.yaml -print -quit)"
+          [[ -n "$PUBSPEC" ]] || { echo 'ZIP không chứa pubspec.yaml.'; exit 1; }
+          PROJECT_DIR="$(dirname "$PUBSPEC")"
+          [[ -f "$PROJECT_DIR/lib/main.dart" ]] || { echo 'Thiếu lib/main.dart.'; exit 1; }
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Generate Android platform files if absent
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          if [[ ! -d android ]]; then
+            flutter create --platforms=android --project-name rais_wallet .
+          fi
+          test -d android/app
+      - name: Flutter dependencies
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: flutter pub get
+      - name: Build APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          if [[ '${{ inputs.build_mode }}' == 'release' ]]; then
+            flutter build apk --release
+          else
+            flutter build apk --debug
+          fi
+      - name: Verify APK and prepare artifact
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.dir }}
+          MODE: ${{ inputs.build_mode }}
+        run: |
+          set -euo pipefail
+          APK="$(find "$PROJECT_DIR/build/app/outputs/flutter-apk" -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          [[ -n "$APK" && -s "$APK" ]] || { echo 'APK không được tạo hoặc rỗng.'; exit 1; }
+          file "$APK"
+          unzip -t "$APK" >/dev/null
+          mkdir -p artifacts
+          cp "$APK" "artifacts/RaisWallet-$MODE.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RaisWallet-${{ inputs.build_mode }}
+          path: artifacts/*.apk
+          if-no-files-found: error
